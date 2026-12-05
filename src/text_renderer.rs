@@ -166,6 +166,7 @@ fn encode_blur_job(
         format: crate::blur::MASK_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mask_view = mask.create_view(&wgpu::TextureViewDescriptor::default());
 

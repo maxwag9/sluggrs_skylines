@@ -164,7 +164,7 @@ impl BlurResources {
             }),
             primitive: PrimitiveState {
                 topology: PrimitiveTopology::TriangleStrip,
-                ..PrimitiveState::default()
+                ..Default::default()
             },
             depth_stencil: None,
             multisample: MultisampleState::default(),
@@ -237,7 +237,7 @@ impl BlurResources {
             }),
             primitive: PrimitiveState {
                 topology: PrimitiveTopology::TriangleStrip,
-                ..PrimitiveState::default()
+                ..Default::default()
             },
             // Depth TESTED but not written, matching the analytic decoration
             // pipeline: a blurred shadow and a hard one must be occluded by
@@ -410,6 +410,7 @@ fn mask_texture(device: &Device, label: &str, width: u32, height: u32) -> wgpu::
         format: MASK_FORMAT,
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

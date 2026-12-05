@@ -1,6 +1,6 @@
 [package]
 name = "sluggrs_skylines"
-version = "0.3.4"
+version = "0.3.6"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0 OR Zlib"
@@ -26,13 +26,13 @@ hotpath-alloc = ["hotpath/hotpath", "hotpath/hotpath-alloc"]
 
 [dependencies]
 cosmic-text = "0.19"
-wgpu = "30.0.1"
-skrifa = "0.48.0"
+wgpu = "31"
+skrifa = "0"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
-hotpath = "0.28.6"
+hotpath = "0"
 rustc-hash = "2"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 winit = "0.30"
