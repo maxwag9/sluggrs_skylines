@@ -57,6 +57,15 @@ struct Inner {
     /// must be the SAME layout rather than two structurally identical ones
     /// that happen to be interned as equivalent.
     border_uniforms_layout: BindGroupLayout,
+    background: Mutex<
+        Vec<(
+            TextureFormat,
+            MultisampleState,
+            Option<DepthStencilState>,
+            BackgroundPipelineState,
+        )>,
+    >,
+    background_uniforms_layout: BindGroupLayout,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +73,11 @@ pub(crate) struct BorderPipelineState {
     pub pipeline: RenderPipeline,
     pub uniforms_layout: BindGroupLayout,
 }
-
+#[derive(Debug, Clone)]
+pub(crate) struct BackgroundPipelineState {
+    pub pipeline: RenderPipeline,
+    pub uniforms_layout: BindGroupLayout,
+}
 impl Cache {
     pub fn new(device: &Device) -> Self {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -173,9 +186,124 @@ impl Cache {
                     }],
                 },
             ),
+            background: Mutex::new(Vec::new()),
+            background_uniforms_layout: device.create_bind_group_layout(
+                &wgpu::BindGroupLayoutDescriptor {
+                    label: Some("sluggrs background uniforms layout"),
+                    entries: &[BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                        ty: BindingType::Buffer {
+                            ty: BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: NonZeroU64::new(80),
+                        },
+                        count: None,
+                    }],
+                },
+            ),
         }))
     }
+    pub(crate) fn get_or_create_background_pipeline(
+        &self,
+        device: &Device,
+        format: TextureFormat,
+        multisample: MultisampleState,
+        depth_stencil: Option<DepthStencilState>,
+    ) -> BackgroundPipelineState {
+        let mut cached = self.0.background.lock().expect("background pipeline cache");
 
+        if let Some((_, _, _, state)) = cached
+            .iter()
+            .find(|(fmt, ms, ds, _)| {
+                fmt == &format && ms == &multisample && ds == &depth_stencil
+            })
+        {
+            return state.clone();
+        }
+
+        let uniforms_layout = &self.0.background_uniforms_layout;
+
+        let layout = device.create_pipeline_layout(
+            &PipelineLayoutDescriptor {
+                label: Some("sluggrs background pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&self.0.uniforms_layout),
+                    Some(&self.0.atlas_layout),
+                    Some(uniforms_layout),
+                ],
+                immediate_size: 0,
+            },
+        );
+
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("sluggrs background shader"),
+            source: ShaderSource::Wgsl(
+                std::borrow::Cow::Borrowed(crate::BACKGROUND_SHADER_WGSL),
+            ),
+        });
+
+        let mut underlay_depth = depth_stencil.clone();
+
+        if let Some(state) = underlay_depth.as_mut() {
+            state.depth_write_enabled = Some(false);
+
+            state.stencil.front.fail_op = wgpu::StencilOperation::Keep;
+            state.stencil.front.depth_fail_op = wgpu::StencilOperation::Keep;
+            state.stencil.front.pass_op = wgpu::StencilOperation::Keep;
+
+            state.stencil.back.fail_op = wgpu::StencilOperation::Keep;
+            state.stencil.back.depth_fail_op = wgpu::StencilOperation::Keep;
+            state.stencil.back.pass_op = wgpu::StencilOperation::Keep;
+
+            state.stencil.write_mask = 0;
+        }
+
+        let pipeline = device.create_render_pipeline(
+            &RenderPipelineDescriptor {
+                label: Some("sluggrs background pipeline"),
+                layout: Some(&layout),
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_background"),
+                    buffers: &[],
+                    compilation_options: PipelineCompilationOptions::default(),
+                },
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_background"),
+                    targets: &[Some(ColorTargetState {
+                        format,
+                        blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: ColorWrites::default(),
+                    })],
+                    compilation_options: PipelineCompilationOptions::default(),
+                }),
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: underlay_depth,
+                multisample,
+                multiview_mask: None,
+                cache: None,
+            },
+        );
+
+        let state = BackgroundPipelineState {
+            pipeline,
+            uniforms_layout: uniforms_layout.clone(),
+        };
+
+        cached.push((
+            format,
+            multisample,
+            depth_stencil,
+            state.clone(),
+        ));
+
+        state
+    }
     pub(crate) fn create_atlas_bind_group(
         &self,
         device: &Device,

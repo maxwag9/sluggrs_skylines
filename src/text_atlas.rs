@@ -1256,6 +1256,19 @@ impl TextAtlas {
             fill_owning,
         )
     }
+    pub(crate) fn get_or_create_background_pipeline(
+        &self,
+        device: &Device,
+        multisample: MultisampleState,
+        depth_stencil: Option<DepthStencilState>,
+    ) -> crate::gpu_cache::BackgroundPipelineState {
+        self.cache.get_or_create_background_pipeline(
+            device,
+            self.format,
+            multisample,
+            depth_stencil,
+        )
+    }
 }
 
 /// Determine the band count for a glyph based on its curve complexity.

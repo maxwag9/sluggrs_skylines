@@ -99,6 +99,10 @@ pub enum DecorationMode {
     /// `o - f(o-f)`, not `o` - so ring and fill must come from one fragment.
     /// That is why the constraints in [`DecorationError`] exist.
     Ring,
+    Background {
+        width_percent: u16,
+        height_percent: u16,
+    },
 }
 
 /// Why a decoration list cannot be rendered as written.
@@ -127,6 +131,8 @@ pub enum DecorationError {
     /// it in both texture size and per-fragment tap count, so an unbounded
     /// value is a resource hazard rather than a slow frame.
     BlurTooLarge,
+    BackgroundHasGlyphEffect,
+    BackgroundSizeOutOfRange,
 }
 
 impl std::fmt::Display for DecorationError {
@@ -142,6 +148,12 @@ impl std::fmt::Display for DecorationError {
                 write!(f, "a blurred decoration cannot also carry a spread")
             }
             Self::BlurTooLarge => write!(f, "blur sigma exceeds {MAX_BLUR_SIGMA} physical pixels"),
+            Self::BackgroundHasGlyphEffect => {
+                write!(f, "a background cannot have spread or blur")
+            }
+            Self::BackgroundSizeOutOfRange => {
+                write!(f, "background dimensions must be between 1% and 1000%")
+            }
         }
     }
 }
@@ -169,36 +181,60 @@ pub fn validate_decorations(decorations: &[TextDecoration]) -> Result<(), Decora
 /// the ring really would have been drawn first. A logical sigma that flushes
 /// to zero under a small scale would likewise validate as filtered and then
 /// draw as analytic.
-pub(crate) fn validate_physical(decorations: &[PhysicalDecoration]) -> Result<(), DecorationError> {
+pub(crate) fn validate_physical(
+    decorations: &[PhysicalDecoration],
+) -> Result<(), DecorationError> {
     let mut seen_ring = false;
+
     for (index, decoration) in decorations.iter().enumerate() {
         if decoration.blur > MAX_BLUR_SIGMA {
             return Err(DecorationError::BlurTooLarge);
         }
-        if decoration.mode != DecorationMode::Ring {
-            // The mask for a filtered decoration is rendered from the
-            // undilated glyph, so a spread would be accepted then ignored.
-            // Checked after the Ring branch so a blurred ring reports the
-            // more specific RingWithBlur.
-            if decoration.is_filtered() && decoration.spread > 0.0 {
-                return Err(DecorationError::BlurWithSpread);
+
+        match decoration.mode {
+            DecorationMode::Solid => {
+                if decoration.is_filtered() && decoration.spread > 0.0 {
+                    return Err(DecorationError::BlurWithSpread);
+                }
             }
-            continue;
-        }
-        if seen_ring {
-            return Err(DecorationError::MultipleRings);
-        }
-        seen_ring = true;
-        if decoration.offset != [0.0, 0.0] {
-            return Err(DecorationError::RingWithOffset);
-        }
-        if index != 0 {
-            return Err(DecorationError::RingNotTopmost);
-        }
-        if decoration.is_filtered() {
-            return Err(DecorationError::RingWithBlur);
+
+            DecorationMode::Background {
+                width_percent,
+                height_percent,
+            } => {
+                if !(1..=1000).contains(&width_percent)
+                    || !(1..=1000).contains(&height_percent)
+                {
+                    return Err(DecorationError::BackgroundSizeOutOfRange);
+                }
+
+                if decoration.spread != 0.0 || decoration.blur != 0.0 {
+                    return Err(DecorationError::BackgroundHasGlyphEffect);
+                }
+            }
+
+            DecorationMode::Ring => {
+                if seen_ring {
+                    return Err(DecorationError::MultipleRings);
+                }
+
+                seen_ring = true;
+
+                if decoration.offset != [0.0, 0.0] {
+                    return Err(DecorationError::RingWithOffset);
+                }
+
+                if index != 0 {
+                    return Err(DecorationError::RingNotTopmost);
+                }
+
+                if decoration.is_filtered() {
+                    return Err(DecorationError::RingWithBlur);
+                }
+            }
         }
     }
+
     Ok(())
 }
 
@@ -254,6 +290,25 @@ impl TextDecoration {
             mode: DecorationMode::Ring,
         }
     }
+
+    pub fn background(
+        color: cosmic_text::Color,
+        width_percent: u16,
+        height_percent: u16,
+        dx: f32,
+        dy: f32,
+    ) -> Self {
+        Self {
+            color,
+            spread: 0.0,
+            offset: [dx, dy],
+            blur: 0.0,
+            mode: DecorationMode::Background {
+                width_percent,
+                height_percent,
+            },
+        }
+    }
 }
 
 /// A decoration resolved to physical pixels, ready for the GPU.
@@ -284,6 +339,9 @@ impl PhysicalDecoration {
         } else {
             self.spread + aa
         }
+    }
+    pub fn is_background(&self) -> bool {
+        matches!(self.mode, DecorationMode::Background { .. })
     }
 }
 
@@ -334,8 +392,12 @@ impl DecorationExtents {
     /// Component-wise union over a resolved decoration list. `aa` is the
     /// antialiasing allowance the shader adds to every dilation.
     pub fn of(decorations: &[PhysicalDecoration], aa: f32) -> Self {
+
         let mut extents = Self::default();
         for decoration in decorations {
+            if decoration.is_background() {
+                continue;
+            }
             let radius = decoration.radius(aa);
             let [dx, dy] = decoration.offset;
             extents.left = extents.left.max(radius - dx);
@@ -791,6 +853,74 @@ mod tests {
         assert_eq!(
             DecorationExtents::of(&[], 0.5),
             DecorationExtents::default()
+        );
+    }
+    #[test]
+    fn background_constructor_carries_dimensions_and_offset() {
+        let background = TextDecoration::background(
+            white(),
+            120,
+            145,
+            3.0,
+            -4.0,
+        );
+
+        assert_eq!(
+            background.mode,
+            DecorationMode::Background {
+                width_percent: 120,
+                height_percent: 145,
+            }
+        );
+
+        assert_eq!(background.offset, [3.0, -4.0]);
+        assert_eq!(background.spread, 0.0);
+        assert_eq!(background.blur, 0.0);
+    }
+    #[test]
+    fn background_does_not_change_glyph_extents() {
+        let background = physical_decoration(
+            TextDecoration::background(white(), 150, 150, 10.0, 10.0),
+            1.0,
+        )
+            .expect("valid background");
+
+        assert_eq!(
+            DecorationExtents::of(&[background], 0.5),
+            DecorationExtents::default()
+        );
+    }
+    #[test]
+    fn backgrounds_can_be_layered_with_other_decorations() {
+        let background = TextDecoration::background(
+            white(),
+            120,
+            140,
+            2.0,
+            3.0,
+        );
+
+        let shadow = TextDecoration::shadow(white(), 4.0, 4.0);
+
+        let outline = TextDecoration::outline(white(), 1.0);
+
+        assert_eq!(
+            validate_decorations(&[
+                outline,
+                background,
+                shadow,
+                background,
+            ]),
+            Ok(())
+        );
+    }
+    #[test]
+    fn invalid_background_dimensions_are_rejected() {
+        let background = TextDecoration::background(white(), 0, 120, 0.0, 0.0);
+
+        assert_eq!(
+            validate_decorations(&[background]),
+            Err(DecorationError::BackgroundSizeOutOfRange)
         );
     }
 }

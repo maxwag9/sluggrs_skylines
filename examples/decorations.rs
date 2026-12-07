@@ -18,7 +18,7 @@ use sluggrs_skylines::{
     TextRenderer, Viewport,
 };
 
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
+use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Weight};
 
 use std::sync::Arc;
 use winit::{
@@ -116,7 +116,7 @@ fn build_lines(font_system: &mut FontSystem, sf: f32) -> Vec<TextLine> {
     let w = |v: u16| Weight(v);
 
     let border = |clr: cosmic_text::Color, width: f32| vec![TextDecoration::outline(clr, width)];
-    let none = Vec::new;
+    let none: fn() -> Vec<TextDecoration> = Vec::new;
 
     macro_rules! line {
         ($family:expr, $weight:expr, $text:expr, $size:expr, $color:expr, $border:expr) => {
@@ -142,162 +142,182 @@ fn build_lines(font_system: &mut FontSystem, sf: f32) -> Vec<TextLine> {
         };
     }
 
-    // --- Width ladder: same fill, same size, growing border ---
-    caption!("Width ladder (36px Inter Bold, black border, logical widths)");
-    for width in [0.5_f32, 1.0, 2.0, 3.0, 5.0] {
-        let text = format!("{width}px border: Slug GPU text rendering");
-        line!(inter, w(700), &text, 36.0, white, border(black, width));
-        y += 52.0;
-    }
-    y += 14.0;
+    // // --- Width ladder: same fill, same size, growing border ---
+    // caption!("Width ladder (36px Inter Bold, black border, logical widths)");
+    // for width in [0.5_f32, 1.0, 2.0, 3.0, 5.0] {
+    //     let text = format!("{width}px border: Slug GPU text rendering");
+    //     line!(inter, w(700), &text, 36.0, white, border(black, width));
+    //     y += 52.0;
+    // }
+    // y += 14.0;
+    //
+    // // --- Border color against the same fill ---
+    // caption!("Border color (48px Inter Black, 2px border)");
+    // line!(inter, w(900), "navy on gold", 48.0, gold, border(navy, 2.0));
+    // y += 66.0;
+    // line!(
+    //     inter,
+    //     w(900),
+    //     "crimson on white",
+    //     48.0,
+    //     white,
+    //     border(crimson, 2.0)
+    // );
+    // y += 66.0;
+    // line!(
+    //     inter,
+    //     w(900),
+    //     "gold on navy fill",
+    //     48.0,
+    //     navy,
+    //     border(gold, 2.0)
+    // );
+    // y += 74.0;
+    //
+    // // --- Small sizes: where a border most easily swallows the fill ---
+    // caption!("Small sizes with a 1px border (fill can be swallowed)");
+    // for size in [10.0_f32, 12.0, 16.0, 24.0] {
+    //     let text = format!("{size}px Inter with a 1px black border: the quick brown fox");
+    //     line!(inter, w(400), &text, size, white, border(black, 1.0));
+    //     y += size * 1.5 + 6.0;
+    // }
+    // y += 12.0;
+    //
+    // // --- Weight interaction: thin strokes vs a heavy border ---
+    // caption!("Weight vs border (28px, 1.5px black border)");
+    // line!(
+    //     inter,
+    //     w(100),
+    //     "Inter Thin (wght=100): hairlines under a border",
+    //     28.0,
+    //     white,
+    //     border(black, 1.5)
+    // );
+    // y += 44.0;
+    // line!(
+    //     roboto,
+    //     Weight::BOLD,
+    //     "Roboto Bold (separate TTF): tight joins under a border",
+    //     28.0,
+    //     white,
+    //     border(black, 1.5)
+    // );
+    // y += 52.0;
+    //
+    // // --- CFF/OTF outlines ---
+    // caption!("OTF/CFF cubic outlines (36px EBH Runes, 2px border)");
+    // line!(
+    //     runes,
+    //     w(400),
+    //     "abcdefghijklm",
+    //     36.0,
+    //     cyan,
+    //     border(navy, 2.0)
+    // );
+    // y += 60.0;
+    //
+    // // --- Deliberately borderless glyph classes ---
+    // caption!("COLRv0 / COLRv1 emoji: borderless by design, border is ignored");
+    // line!(
+    //     twemoji,
+    //     w(400),
+    //     "\u{1F600}\u{1F60D}\u{1F525}\u{2764}\u{1F680}",
+    //     48.0,
+    //     white,
+    //     border(black, 3.0)
+    // );
+    // y += 62.0;
+    // line!(
+    //     noto_emoji,
+    //     w(400),
+    //     "\u{1F600}\u{1F60D}\u{1F525}\u{2764}\u{1F680}",
+    //     48.0,
+    //     white,
+    //     border(black, 3.0)
+    // );
+    // y += 66.0;
+    //
+    // // --- Hard drop shadows: offset, no dilation ---
+    // caption!("Hard drop shadow (40px Inter Bold, spread 0, offset only)");
+    // for (dx, dy) in [(2.0_f32, 2.0_f32), (4.0, 4.0), (-3.0, 3.0)] {
+    //     let text = format!("offset ({dx}, {dy}): shadow with no spread");
+    //     line!(
+    //         inter,
+    //         w(700),
+    //         &text,
+    //         40.0,
+    //         white,
+    //         vec![TextDecoration::shadow(black, dx, dy)]
+    //     );
+    //     y += 58.0;
+    // }
+    // y += 12.0;
+    //
+    // // --- Spread plus offset on one decoration ---
+    // caption!("Spread + offset together (40px, 2px spread, offset (3, 3))");
+    // line!(
+    //     inter,
+    //     w(700),
+    //     "a dilated, displaced shadow",
+    //     40.0,
+    //     white,
+    //     vec![TextDecoration {
+    //         color: navy,
+    //         spread: 2.0,
+    //         offset: [3.0, 3.0],
+    //         blur: 0.0,
+    //         mode: DecorationMode::Solid,
+    //     }]
+    // );
+    // y += 62.0;
+    //
+    // // --- Several decorations on one area, CSS back-to-front order ---
+    // caption!("Three decorations, back-to-front like CSS: first entry on top");
+    // line!(
+    //     inter,
+    //     w(700),
+    //     "outline over cyan over crimson",
+    //     44.0,
+    //     white,
+    //     vec![
+    //         TextDecoration::outline(black, 1.5),
+    //         TextDecoration::shadow(cyan, 4.0, 4.0),
+    //         TextDecoration::shadow(crimson, 8.0, 8.0),
+    //     ]
+    // );
+    // y += 70.0;
+    //
+    // // --- A/B reference: identical line with no decoration at all ---
+    // caption!("Reference: no decorations (the zero-cost normal path)");
+    // line!(
+    //     inter,
+    //     w(700),
+    //     "36px Inter Bold, decorations: &[]",
+    //     36.0,
+    //     pink,
+    //     none()
+    // );
+    // y += 70.0;
+    let glass_blue = Color::rgba(30, 65, 120, 185);
 
-    // --- Border color against the same fill ---
-    caption!("Border color (48px Inter Black, 2px border)");
-    line!(inter, w(900), "navy on gold", 48.0, gold, border(navy, 2.0));
-    y += 66.0;
-    line!(
-        inter,
-        w(900),
-        "crimson on white",
-        48.0,
-        white,
-        border(crimson, 2.0)
-    );
-    y += 66.0;
-    line!(
-        inter,
-        w(900),
-        "gold on navy fill",
-        48.0,
-        navy,
-        border(gold, 2.0)
-    );
-    y += 74.0;
-
-    // --- Small sizes: where a border most easily swallows the fill ---
-    caption!("Small sizes with a 1px border (fill can be swallowed)");
-    for size in [10.0_f32, 12.0, 16.0, 24.0] {
-        let text = format!("{size}px Inter with a 1px black border: the quick brown fox");
-        line!(inter, w(400), &text, size, white, border(black, 1.0));
-        y += size * 1.5 + 6.0;
-    }
-    y += 12.0;
-
-    // --- Weight interaction: thin strokes vs a heavy border ---
-    caption!("Weight vs border (28px, 1.5px black border)");
-    line!(
-        inter,
-        w(100),
-        "Inter Thin (wght=100): hairlines under a border",
-        28.0,
-        white,
-        border(black, 1.5)
-    );
-    y += 44.0;
-    line!(
-        roboto,
-        Weight::BOLD,
-        "Roboto Bold (separate TTF): tight joins under a border",
-        28.0,
-        white,
-        border(black, 1.5)
-    );
-    y += 52.0;
-
-    // --- CFF/OTF outlines ---
-    caption!("OTF/CFF cubic outlines (36px EBH Runes, 2px border)");
-    line!(
-        runes,
-        w(400),
-        "abcdefghijklm",
-        36.0,
-        cyan,
-        border(navy, 2.0)
-    );
-    y += 60.0;
-
-    // --- Deliberately borderless glyph classes ---
-    caption!("COLRv0 / COLRv1 emoji: borderless by design, border is ignored");
-    line!(
-        twemoji,
-        w(400),
-        "\u{1F600}\u{1F60D}\u{1F525}\u{2764}\u{1F680}",
-        48.0,
-        white,
-        border(black, 3.0)
-    );
-    y += 62.0;
-    line!(
-        noto_emoji,
-        w(400),
-        "\u{1F600}\u{1F60D}\u{1F525}\u{2764}\u{1F680}",
-        48.0,
-        white,
-        border(black, 3.0)
-    );
-    y += 66.0;
-
-    // --- Hard drop shadows: offset, no dilation ---
-    caption!("Hard drop shadow (40px Inter Bold, spread 0, offset only)");
-    for (dx, dy) in [(2.0_f32, 2.0_f32), (4.0, 4.0), (-3.0, 3.0)] {
-        let text = format!("offset ({dx}, {dy}): shadow with no spread");
-        line!(
-            inter,
-            w(700),
-            &text,
-            40.0,
-            white,
-            vec![TextDecoration::shadow(black, dx, dy)]
-        );
-        y += 58.0;
-    }
-    y += 12.0;
-
-    // --- Spread plus offset on one decoration ---
-    caption!("Spread + offset together (40px, 2px spread, offset (3, 3))");
     line!(
         inter,
         w(700),
-        "a dilated, displaced shadow",
+        "Text with an actual rectangular background",
         40.0,
         white,
-        vec![TextDecoration {
-            color: navy,
-            spread: 2.0,
-            offset: [3.0, 3.0],
-            blur: 0.0,
-            mode: DecorationMode::Solid,
-        }]
-    );
-    y += 62.0;
-
-    // --- Several decorations on one area, CSS back-to-front order ---
-    caption!("Three decorations, back-to-front like CSS: first entry on top");
-    line!(
-        inter,
-        w(700),
-        "outline over cyan over crimson",
-        44.0,
-        white,
         vec![
-            TextDecoration::outline(black, 1.5),
-            TextDecoration::shadow(cyan, 4.0, 4.0),
-            TextDecoration::shadow(crimson, 8.0, 8.0),
+            TextDecoration::outline(black, 1.0),
+            TextDecoration::background(
+                glass_blue,
+                120,
+                145,
+                0.0,
+                4.0,
+            ),
+            TextDecoration::shadow(crimson, 5.0, 5.0),
         ]
     );
-    y += 70.0;
-
-    // --- A/B reference: identical line with no decoration at all ---
-    caption!("Reference: no decorations (the zero-cost normal path)");
-    line!(
-        inter,
-        w(700),
-        "36px Inter Bold, decorations: &[]",
-        36.0,
-        pink,
-        none()
-    );
-
     lines
 }
 
@@ -386,9 +406,21 @@ async fn init_render_state(window: Arc<Window>) -> RenderState {
     }
 }
 
+fn zoomed_point(
+    point: [f32; 2],
+    center: [f32; 2],
+    zoom: f32,
+) -> [f32; 2] {
+    [
+        center[0] + (point[0] - center[0]) * zoom,
+        center[1] + (point[1] - center[1]) * zoom,
+    ]
+}
+
 fn render(state: &mut RenderState) {
     let frame = match state.surface.get_current_texture() {
-        wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+        wgpu::CurrentSurfaceTexture::Success(f)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
         other => {
             log::error!("Failed to get surface texture: {other:?}");
             return;
@@ -399,42 +431,56 @@ fn render(state: &mut RenderState) {
         .texture
         .create_view(&wgpu::TextureViewDescriptor::default());
 
-    let vp_w = (state.config.width as f32 / state.zoom) as u32;
-    let vp_h = (state.config.height as f32 / state.zoom) as u32;
+    let width = state.config.width;
+    let height = state.config.height;
+    let center = [
+        width as f32 * 0.5,
+        height as f32 * 0.5,
+    ];
+
     state.viewport.update(
         &state.queue,
-        Resolution {
-            width: vp_w.max(1),
-            height: vp_h.max(1),
-        },
+        Resolution { width, height },
     );
     state.viewport.set_scroll_offset(&state.queue, state.scroll);
 
+    let zoom = state.zoom;
+    let rotation_origin = zoomed_point([0.0, 0.0], center, zoom);
     let borders_on = state.borders_on;
+
     let text_areas: Vec<TextArea<'_>> = state
         .lines
         .iter()
-        .map(|line| TextArea {
-            buffer: &line.buffer,
-            left: line.left,
-            top: line.top,
-            scale: 1.0,
-            bounds: TextBounds {
-                left: 0,
-                top: 0,
-                right: vp_w as i32,
-                bottom: vp_h as i32,
-            },
-            default_color: line.default_color,
-            decorations: if borders_on { &line.decorations } else { &[] },
-            rotation: 10.0,
-            rotation_origin: [0.0, 0.0],
+        .map(|line| {
+            let position = zoomed_point(
+                [line.left, line.top],
+                center,
+                zoom,
+            );
+
+            TextArea {
+                buffer: &line.buffer,
+                left: position[0],
+                top: position[1],
+                scale: zoom,
+                bounds: TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: width as i32,
+                    bottom: height as i32,
+                },
+                default_color: line.default_color,
+                decorations: if borders_on {
+                    &line.decorations
+                } else {
+                    &[]
+                },
+                rotation: 10.0,
+                rotation_origin,
+            }
         })
         .collect();
 
-    // One encoder for both phases: prepare() encodes the mask and blur passes
-    // for filtered decorations, so a separate render encoder would leave that
-    // work unsubmitted and every blurred shadow empty.
     let mut encoder = state
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -531,11 +577,39 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(state) = &mut self.state {
-                    let scroll = match delta {
+                    let amount = match delta {
                         winit::event::MouseScrollDelta::LineDelta(_, y) => y,
-                        winit::event::MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 50.0,
+                        winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                            pos.y as f32 / 50.0
+                        }
                     };
-                    state.zoom = (state.zoom * (1.0 + scroll * 0.1)).clamp(0.1, 20.0);
+
+                    let old_zoom = state.zoom;
+                    let new_zoom = (old_zoom * (amount * 0.1).exp())
+                        .clamp(0.01, 200000.0);
+
+                    let center = [
+                        state.config.width as f32 * 0.5,
+                        state.config.height as f32 * 0.5,
+                    ];
+
+                    let cursor = [
+                        state.last_mouse[0] - center[0],
+                        state.last_mouse[1] - center[1],
+                    ];
+
+                    let world_position = [
+                        (cursor[0] - state.scroll[0]) / old_zoom,
+                        (cursor[1] - state.scroll[1]) / old_zoom,
+                    ];
+
+                    state.scroll = [
+                        cursor[0] - world_position[0] * new_zoom,
+                        cursor[1] - world_position[1] * new_zoom,
+                    ];
+
+                    state.zoom = new_zoom;
+
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -551,7 +625,7 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 if let Some(state) = &mut self.state {
-                    let step = 50.0 / state.zoom;
+                    let step = 50.0;
                     match key {
                         winit::keyboard::KeyCode::ArrowUp => state.scroll[1] += step,
                         winit::keyboard::KeyCode::ArrowDown => state.scroll[1] -= step,
@@ -595,8 +669,8 @@ impl ApplicationHandler for App {
                     if state.dragging {
                         let dx = pos[0] - state.last_mouse[0];
                         let dy = pos[1] - state.last_mouse[1];
-                        state.scroll[0] += dx / state.zoom;
-                        state.scroll[1] += dy / state.zoom;
+                        state.scroll[0] += dx;
+                        state.scroll[1] += dy;
                         if let Some(window) = &self.window {
                             window.request_redraw();
                         }

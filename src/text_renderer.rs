@@ -70,6 +70,8 @@ struct CachedTextArea {
 
     rotation: f32,
     rotation_origin_offset: [f32; 2],
+    layout_bounds: Option<[f32; 4]>,
+    background_depth: f32,
 }
 
 /// Per-decoration-draw paint. 32 bytes, matching `BorderParams` in the
@@ -93,6 +95,7 @@ impl BorderUniform {
             mode: match decoration.mode {
                 DecorationMode::Solid => 0,
                 DecorationMode::Ring => 1,
+                DecorationMode::Background { .. } => unreachable!(),
             },
             offset: decoration.offset,
         }
@@ -106,8 +109,8 @@ enum DrawStream {
     /// A pre-blurred shadow composited from its own texture. Carries an index
     /// into `blur_jobs` rather than an instance range.
     Shadow,
+    Background,
 }
-
 #[derive(Clone, Copy)]
 enum DrawMode {
     Fill,
@@ -409,12 +412,14 @@ pub(crate) const DECORATION_AA: f32 = 0.5;
 
 /// The largest distance-query radius any of these decorations needs, or
 /// `None` when there is nothing to draw. Offset is excluded on purpose.
-fn widest_spread(decorations: &[PhysicalDecoration]) -> Option<f32> {
-    decorations
-        .iter()
+fn widest_spread(
+    decorations: &[PhysicalDecoration],
+) -> Option<f32> {
+    decorations.iter()
+        .filter(|d| !d.is_background())
         .map(|d| d.spread + DECORATION_AA)
-        .fold(None, |acc: Option<f32>, r| {
-            Some(acc.map_or(r, |a| a.max(r)))
+        .fold(None, |acc: Option<f32>, radius| {
+            Some(acc.map_or(radius, |a| a.max(radius)))
         })
 }
 
@@ -458,7 +463,9 @@ impl BorderCapacity {
         self.radius_units = self.radius_units.max(units);
     }
 }
-
+fn add_border_requirement(requirements: &mut FxHashMap<GlyphKey, BorderCapacity>, key: GlyphKey, ppem: f32, radius_px: f32, units_per_em: f32) {
+    requirements.entry(key).or_default().extend(ppem, radius_px, units_per_em);
+}
 fn instance_stream_unchanged(current: &[GlyphInstance], previous: &[GlyphInstance]) -> bool {
     bytemuck::cast_slice::<_, u8>(current) == bytemuck::cast_slice::<_, u8>(previous)
 }
@@ -484,6 +491,7 @@ struct MissArea<'a> {
     all_runs_included: bool,
     decorations: Vec<PhysicalDecoration>,
     extents: DecorationExtents,
+    layout_bounds: Option<[f32; 4]>,
 }
 
 /// Plan record per text area produced by pass 1 and consumed by pass 3 in input order.
@@ -519,6 +527,13 @@ impl AreaPlan<'_> {
                 decorations
             }
             AreaPlan::Miss(area) => &area.decorations,
+        }
+    }
+    fn cache_key(&self) -> TextAreaCacheKey {
+        match self {
+            Self::HitDirect { cache_key, .. }
+            | Self::ReCull { cache_key, .. } => *cache_key,
+            Self::Miss(area) => area.cache_key,
         }
     }
 }
@@ -578,6 +593,10 @@ pub struct TextRenderer {
     raster_vertex_buffer: Buffer,
     raster_vertex_buffer_size: u64,
     raster_glyphs_to_render: u32,
+    background_pipeline: Option<RenderPipeline>,
+    background_uniform_buffer: Option<Buffer>,
+    background_uniform_bind_group: Option<BindGroup>,
+    background_uniform_stride: u64,
 }
 
 impl TextRenderer {
@@ -640,9 +659,84 @@ impl TextRenderer {
             raster_vertex_buffer,
             raster_vertex_buffer_size,
             raster_glyphs_to_render: 0,
+            background_pipeline: None,
+            background_uniform_buffer: None,
+            background_uniform_bind_group: None,
+            background_uniform_stride: 0,
         }
     }
+    fn upload_background_resources(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        atlas: &TextAtlas,
+        uniforms: &[BackgroundUniform],
+    ) {
+        if uniforms.is_empty() {
+            return;
+        }
 
+        let state = atlas.get_or_create_background_pipeline(
+            device,
+            self.multisample,
+            self.depth_stencil.clone(),
+        );
+
+        self.background_pipeline = Some(state.pipeline);
+
+        let uniform_size = std::mem::size_of::<BackgroundUniform>() as u64;
+        let alignment = u64::from(
+            device.limits().min_uniform_buffer_offset_alignment,
+        );
+
+        self.background_uniform_stride =
+            uniform_size.next_multiple_of(alignment.max(1));
+
+        let required = self.background_uniform_stride * uniforms.len() as u64;
+
+        let recreate = self
+            .background_uniform_buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() < required);
+
+        if recreate {
+            let buffer = device.create_buffer(&BufferDescriptor {
+                label: Some("sluggrs background uniforms"),
+                size: required.max(uniform_size),
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+            let bind_group = device.create_bind_group(&BindGroupDescriptor {
+                label: Some("sluggrs background uniform bind group"),
+                layout: &state.uniforms_layout,
+                entries: &[BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(BufferBinding {
+                        buffer: &buffer,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(uniform_size),
+                    }),
+                }],
+            });
+
+            self.background_uniform_buffer = Some(buffer);
+            self.background_uniform_bind_group = Some(bind_group);
+        }
+
+        let buffer = self
+            .background_uniform_buffer
+            .as_ref()
+            .expect("background buffer created");
+
+        for (index, uniform) in uniforms.iter().enumerate() {
+            queue.write_buffer(
+                buffer,
+                self.background_uniform_stride * index as u64,
+                bytemuck::bytes_of(uniform),
+            );
+        }
+    }
     /// Prepare text areas for rendering, with per-glyph depth mapping.
     ///
     /// `encoder` and `cache` are unused - they exist for cryoglyph API
@@ -806,25 +900,26 @@ impl TextRenderer {
 
             let mut all_runs_included = true;
             let mut started_visible_range = false;
+            let bounds = [
+                bounds_min_x,
+                bounds_min_y,
+                bounds_max_x,
+                bounds_max_y,
+            ];
+            let can_break_after_visible = normalized_rotation(text_area.rotation) == 0.0;
+
             for run in text_area.buffer.layout_runs() {
-                if !run_is_visible(
-                    text_area.top,
-                    text_area.scale,
-                    scroll[1],
-                    &run,
-                    bounds_min_y,
-                    bounds_max_y,
-                    extents,
-                    text_area.rotation
-                ) {
+                if !run_is_visible(&text_area, scroll, &run, bounds, extents) {
                     all_runs_included = false;
-                    if started_visible_range {
+                    if started_visible_range && can_break_after_visible {
                         break;
                     }
                     continue;
                 }
+
                 started_visible_range = true;
                 let line_y = run.line_y;
+
                 for glyph in run.glyphs {
                     let key = GlyphKey::from_layout_glyph(glyph);
                     if atlas.glyph_mark_used(&key).is_none() {
@@ -834,7 +929,7 @@ impl TextRenderer {
                 }
             }
             let work_end = work.len();
-
+            let layout_bounds = buffer_layout_bounds(text_area.buffer);
             plans.push(AreaPlan::Miss(MissArea {
                 cache_key,
                 text_area,
@@ -848,6 +943,7 @@ impl TextRenderer {
                 all_runs_included,
                 decorations,
                 extents,
+                layout_bounds
             }));
         }
 
@@ -877,19 +973,25 @@ impl TextRenderer {
         // requirement is the widest spread any of them asks for. Offset is
         // deliberately absent: it translates the quad, it does not change
         // which boundary is nearest a fragment in glyph space.
-        let mut border_requirements: FxHashMap<GlyphKey, BorderCapacity> = FxHashMap::default();
+        let mut border_requirements: FxHashMap<GlyphKey, BorderCapacity> =
+            FxHashMap::default();
+
         for plan in &plans {
             let Some(radius_px) = widest_spread(plan.decorations()) else {
                 continue;
             };
+
             match plan {
-                AreaPlan::HitDirect { cache_key, .. } | AreaPlan::ReCull { cache_key, .. } => {
+                AreaPlan::HitDirect { cache_key, .. } => {
                     let cached = &self.text_area_cache[cache_key];
+
                     for instance in &cached.instances {
                         if let Some((key, units_per_em)) =
                             bordered_key_for(atlas, &cached.distinct_keys, instance.glyph_offset)
                         {
-                            border_requirements.entry(key).or_default().extend(
+                            add_border_requirement(
+                                &mut border_requirements,
+                                key,
                                 instance.ppem,
                                 radius_px,
                                 units_per_em,
@@ -897,30 +999,101 @@ impl TextRenderer {
                         }
                     }
                 }
-                AreaPlan::Miss(area) => {
-                    for wi in &work[area.work_start..area.work_end] {
-                        let entry = atlas.glyph(&wi.key).expect("glyph resolved");
-                        if !entry.is_non_vector()
-                            && !entry.is_color_vector()
-                            && !entry.is_color_v1_vector()
+
+                AreaPlan::ReCull {
+                    cache_key,
+                    dx,
+                    dy,
+                    bounds,
+                    scroll: plan_scroll,
+                    extents,
+                    ..
+                } => {
+                    let cached = &self.text_area_cache[cache_key];
+
+                    let (visible_instances, _, _) = re_cull_vector_instances(
+                        &cached.instances,
+                        &cached.decorated,
+                        cached.complete,
+                        *dx,
+                        *dy,
+                        *plan_scroll,
+                        *bounds,
+                        *extents,
+                    );
+
+                    for instance in &visible_instances {
+                        if let Some((key, units_per_em)) =
+                            bordered_key_for(atlas, &cached.distinct_keys, instance.glyph_offset)
                         {
-                            border_requirements.entry(wi.key).or_default().extend(
-                                wi.glyph.font_size * area.text_area.scale,
+                            add_border_requirement(
+                                &mut border_requirements,
+                                key,
+                                instance.ppem,
                                 radius_px,
-                                entry.units_per_em,
+                                units_per_em,
                             );
                         }
                     }
                 }
+
+                AreaPlan::Miss(area) => {
+                    let text_area = &area.text_area;
+                    let rotation = rotation_transform(text_area);
+                    let bounds = [
+                        area.bounds_min_x,
+                        area.bounds_min_y,
+                        area.bounds_max_x,
+                        area.bounds_max_y,
+                    ];
+
+                    for wi in &work[area.work_start..area.work_end] {
+                        let entry = atlas.glyph(&wi.key).expect("glyph resolved");
+
+                        if entry.is_non_vector()
+                            || entry.is_color_vector()
+                            || entry.is_color_v1_vector()
+                        {
+                            continue;
+                        }
+
+                        let screen_rect = vector_glyph_rect(
+                            text_area,
+                            wi.glyph,
+                            wi.line_y,
+                            entry.bounds,
+                            entry.units_per_em,
+                        );
+
+                        if !vector_rect_visible(
+                            rotated_rect_aabb(screen_rect, rotation),
+                            scroll,
+                            bounds,
+                            area.extents,
+                        ) {
+                            continue;
+                        }
+
+                        add_border_requirement(
+                            &mut border_requirements,
+                            wi.key,
+                            wi.glyph.font_size * text_area.scale,
+                            radius_px,
+                            entry.units_per_em,
+                        );
+                    }
+                }
             }
         }
+
         for (key, capacity) in border_requirements {
             atlas.resolve_border_glyph(key, capacity.ppem, capacity.radius_units)?;
         }
 
         // ===== Pass 3: emit instances per area in input order =====
-        let bordered_frame = plans.iter().any(|plan| !plan.decorations().is_empty());
+        let decorated_frame = plans.iter().any(|plan| !plan.decorations().is_empty());
         let mut border_uniforms = Vec::new();
+        let mut background_uniforms = Vec::new();
         let mut pending_blurs: Vec<PendingBlur> = Vec::new();
         self.blur_jobs.clear();
         if plans.iter().any(|plan| {
@@ -967,7 +1140,7 @@ impl TextRenderer {
                     // the ordered-draw path with nothing ordered to draw,
                     // and the area's text would vanish the frame its
                     // decorations were removed.
-                    if decorations.is_empty() {
+                    if decorations.iter().all(PhysicalDecoration::is_background) {
                         cached.border_instances.clear();
                     } else {
                         let mut refreshed = Vec::new();
@@ -1023,7 +1196,7 @@ impl TextRenderer {
                     non_vector_collector.extend_from_slice(&cached.non_vector_glyphs);
                     self.instances.extend_from_slice(&instances);
                     let mut border_instances = Vec::new();
-                    if !decorations.is_empty() {
+                    if decorations.iter().any(|d| !d.is_background()) {
                         for instance in &instances {
                             if let Some((key, _)) = bordered_key_for(
                                 atlas,
@@ -1099,42 +1272,39 @@ impl TextRenderer {
 
                         if entry.is_color_v1_vector() {
                             if let Some(v1_entry) = atlas.color_v1_glyph(&wi.key) {
-                                let scale =
-                                    glyph.font_size * text_area.scale / v1_entry.units_per_em;
-                                let glyph_x =
-                                    text_area.left + (glyph.x + glyph.x_offset) * text_area.scale;
-                                let glyph_y =
-                                    text_area.top + (wi.line_y + glyph.y_offset) * text_area.scale;
-                                let [min_x, min_y, max_x, max_y] = v1_entry.bounds;
-                                let screen_x = glyph_x + min_x * scale;
-                                let screen_y = glyph_y - max_y * scale;
-                                let screen_w = (max_x - min_x) * scale;
-                                let screen_h = (max_y - min_y) * scale;
 
-                                let screen_rect = [screen_x, screen_y, screen_w, screen_h];
-                                if vector_rect_visible(
+                                let screen_rect = vector_glyph_rect(
+                                    text_area,
+                                    glyph,
+                                    wi.line_y,
+                                    entry.bounds,
+                                    entry.units_per_em,
+                                );
+
+                                if !vector_rect_visible(
                                     rotated_rect_aabb(screen_rect, rotation),
                                     scroll,
                                     bounds,
-                                    DecorationExtents::default(),
+                                    area.extents,
                                 ) {
-                                    area_instances.push(GlyphInstance {
-                                        screen_rect,
-                                        color: match glyph.color_opt {
-                                            Some(c) => color_to_f32(c),
-                                            None => area.default_color,
-                                        },
-                                        glyph_offset: v1_entry.glyph_offset,
-                                        cmd_texel_count: v1_entry.cmd_texel_count,
-                                        depth: metadata_to_depth(glyph.metadata),
-                                        ppem: glyph.font_size * text_area.scale,
-                                        rotation,
-                                    });
-                                    // COLRv1 is never decorated.
-                                    area_decorated.push(false);
-                                } else {
                                     complete = false;
+                                    continue;
                                 }
+
+                                area_instances.push(GlyphInstance {
+                                    screen_rect,
+                                    color: match glyph.color_opt {
+                                        Some(c) => color_to_f32(c),
+                                        None => area.default_color,
+                                    },
+                                    glyph_offset: v1_entry.glyph_offset,
+                                    cmd_texel_count: v1_entry.cmd_texel_count,
+                                    depth: metadata_to_depth(glyph.metadata),
+                                    ppem: glyph.font_size * text_area.scale,
+                                    rotation,
+                                });
+                                // COLRv1 is never decorated.
+                                area_decorated.push(false);
                             } else {
                                 complete = false;
                             }
@@ -1240,7 +1410,7 @@ impl TextRenderer {
                         // that gained a Ring after being cached undecorated
                         // treating its mono glyphs as ordinary fills.
                         area_decorated.push(true);
-                        if !decorations.is_empty() {
+                        if decorations.iter().any(|d| !d.is_background()) {
                             area_border_instances.push(GlyphInstance {
                                 glyph_offset: atlas
                                     .border_descriptor(&wi.key)
@@ -1257,7 +1427,15 @@ impl TextRenderer {
                     self.border_instances
                         .extend_from_slice(&area_border_instances);
                     non_vector_collector.extend_from_slice(&area_non_vector);
-
+                    let background_depth = area_instances
+                        .first()
+                        .map(|instance| instance.depth)
+                        .or_else(|| {
+                            area_non_vector
+                                .first()
+                                .map(|glyph| glyph.depth)
+                        })
+                        .unwrap_or(0.0);
                     self.text_area_cache.insert(
                         area.cache_key,
                         CachedTextArea {
@@ -1286,94 +1464,117 @@ impl TextRenderer {
                                 text_area.rotation_origin[0] - text_area.left,
                                 text_area.rotation_origin[1] - text_area.top,
                             ],
+                            layout_bounds: area.layout_bounds,
+                            background_depth,
                         },
                     );
                 }
             }
             let normal_end = self.instances.len() as u32;
             let border_end = self.border_instances.len() as u32;
-            // Every decoration of this area draws the SAME instance range -
-            // offset and dilation live in the uniform and are applied in the
-            // vertex shader, so N decorations cost N uniform rebinds rather
-            // than N copies of the instance stream.
-            //
-            // ONE traversal in reverse, emitting whichever kind each entry
-            // is. The list is back-to-front like CSS text-shadow, so the
-            // first entry paints on top and is encoded last. Walking the
-            // filtered entries and the analytic ones as two separate groups
-            // would reorder them relative to each other: [blur, solid] must
-            // paint solid first, but two groups put the blur first.
-            //
-            // Every analytic decoration draws the SAME instance range -
-            // offset and dilation live in the uniform and are applied in the
-            // vertex shader - so N of them cost N uniform rebinds rather than
-            // N copies of the instance stream.
-            if border_end > border_start {
-                let area_bounds = plan_bounds(plan);
-                // Index 0 is skipped when it is the ring: that one is emitted
-                // below, interleaved with the COLR runs, so mono and COLR
-                // glyphs keep their relative order at the fill stage.
-                let analytic_end = decorations.len();
-                let analytic_start = usize::from(ring.is_some());
-                for decoration in decorations[analytic_start..analytic_end].iter().rev() {
-                    if decoration.is_filtered() {
-                        let instances =
-                            &self.border_instances[border_start as usize..border_end as usize];
-                        let support = crate::types::blur_support(decoration.blur);
-                        // One composite quad carries one depth, so a mask
-                        // spanning glyphs at different depths would have to
-                        // pick one and be occluded wrongly for the rest.
-                        // Partition instead: one job per distinct depth,
-                        // which is a single job for the usual case where an
-                        // area's glyphs share a depth.
-                        for depth in distinct_depths(instances) {
-                            let Some(glyph_bounds) =
-                                instance_bounds_at_depth(instances, scroll, depth)
-                            else {
-                                continue;
-                            };
-                            let Some(geometry) = crate::blur::BlurGeometry::new(
-                                glyph_bounds,
-                                area_bounds,
-                                decoration.offset,
-                                decoration.blur,
-                                support,
-                            ) else {
-                                continue;
-                            };
-                            // Queued rather than encoded here: the atlas
-                            // storage buffer is not flushed until after this
-                            // pass, and the mask reads glyph data out of it.
+
+            let area_bounds = plan_bounds(plan);
+            let analytic_start = usize::from(ring.is_some());
+
+            let cached_area = self
+                .text_area_cache
+                .get(&plan.cache_key())
+                .expect("text area cache entry exists");
+
+            for decoration in decorations[analytic_start..].iter().rev() {
+                if decoration.is_background() {
+                    if let Some(layout_bounds) = cached_area.layout_bounds {
+                        if let Some(uniform) = make_background_uniform(
+                            layout_bounds,
+                            cached_area.left,
+                            cached_area.top,
+                            cached_area.scale,
+                            cached_area.rotation,
+                            cached_area.rotation_origin_offset,
+                            [
+                                area_bounds[0],
+                                area_bounds[1],
+                                area_bounds[2],
+                                area_bounds[3],
+                            ],
+                            cached_area.background_depth,
+                            decoration,
+                        ) {
+                            let uniform_offset = background_uniforms.len() as u32;
+                            background_uniforms.push(uniform);
+
                             self.draws.push(OrderedDraw {
-                                stream: DrawStream::Shadow,
-                                range: pending_blurs.len() as u32..pending_blurs.len() as u32 + 1,
+                                stream: DrawStream::Background,
+                                range: 0..1,
                                 mode: DrawMode::Underlay,
-                                uniform_offset: 0,
-                            });
-                            pending_blurs.push(PendingBlur {
-                                instances: border_start..border_end,
-                                geometry,
-                                color: decoration.color,
-                                depth,
+                                uniform_offset,
                             });
                         }
-                    } else {
-                        let uniform_offset = border_uniforms.len() as u32;
-                        border_uniforms.push(BorderUniform::of(decoration));
+                    }
+
+                    continue;
+                }
+
+                if border_end <= border_start {
+                    continue;
+                }
+
+                if decoration.is_filtered() {
+                    let instances =
+                        &self.border_instances[border_start as usize..border_end as usize];
+
+                    let support = crate::types::blur_support(decoration.blur);
+
+                    for depth in distinct_depths(instances) {
+                        let Some(glyph_bounds) =
+                            instance_bounds_at_depth(instances, scroll, depth)
+                        else {
+                            continue;
+                        };
+
+                        let Some(geometry) = crate::blur::BlurGeometry::new(
+                            glyph_bounds,
+                            area_bounds,
+                            decoration.offset,
+                            decoration.blur,
+                            support,
+                        ) else {
+                            continue;
+                        };
+
                         self.draws.push(OrderedDraw {
-                            stream: DrawStream::Border,
-                            range: border_start..border_end,
+                            stream: DrawStream::Shadow,
+                            range: pending_blurs.len() as u32
+                                ..pending_blurs.len() as u32 + 1,
                             mode: DrawMode::Underlay,
-                            uniform_offset,
+                            uniform_offset: 0,
+                        });
+
+                        pending_blurs.push(PendingBlur {
+                            instances: border_start..border_end,
+                            geometry,
+                            color: decoration.color,
+                            depth,
                         });
                     }
+                } else {
+                    let uniform_offset = border_uniforms.len() as u32;
+
+                    border_uniforms.push(BorderUniform::of(decoration));
+
+                    self.draws.push(OrderedDraw {
+                        stream: DrawStream::Border,
+                        range: border_start..border_end,
+                        mode: DrawMode::Underlay,
+                        uniform_offset,
+                    });
                 }
             }
 
             match ring {
                 // No ring: the fill draws as one range, exactly as before.
                 None => {
-                    if bordered_frame && normal_end > normal_start {
+                    if decorated_frame && normal_end > normal_start {
                         self.draws.push(OrderedDraw {
                             stream: DrawStream::Normal,
                             range: normal_start..normal_end,
@@ -1458,6 +1659,12 @@ impl TextRenderer {
             atlas,
             &border_uniforms,
             !(all_direct_hits && border_order_unchanged),
+        );
+        self.upload_background_resources(
+            device,
+            queue,
+            atlas,
+            &background_uniforms,
         );
         // Stamped with the generation these entries were VALIDATED against,
         // sampled before pass 2, not with whatever the atlas reports now. The
@@ -1687,13 +1894,13 @@ impl TextRenderer {
             return Err(RenderError::RemovedFromAtlas);
         }
 
-        if self.border_instances.is_empty() && self.glyphs_to_render > 0 {
+        if self.draws.is_empty() && self.border_instances.is_empty() && self.glyphs_to_render > 0 {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &viewport.bind_group, &[]);
             pass.set_bind_group(1, atlas.bind_group(), &[]);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.draw(0..4, 0..self.glyphs_to_render);
-        } else if !self.border_instances.is_empty() {
+        } else if !self.draws.is_empty() {
             pass.set_bind_group(0, &viewport.bind_group, &[]);
             pass.set_bind_group(1, atlas.bind_group(), &[]);
             for draw in &self.draws {
@@ -1744,6 +1951,28 @@ impl TextRenderer {
                         pass.set_bind_group(0, &viewport.bind_group, &[]);
                         pass.set_bind_group(1, atlas.bind_group(), &[]);
                         continue;
+                    }
+                    (
+                        DrawStream::Background,
+                        DrawMode::Underlay,
+                    ) => {
+                        let pipeline = self
+                            .background_pipeline
+                            .as_ref()
+                            .expect("background pipeline created during prepare");
+
+                        pass.set_pipeline(pipeline);
+
+                        let offset =
+                            (u64::from(draw.uniform_offset) * self.background_uniform_stride) as u32;
+
+                        pass.set_bind_group(
+                            2,
+                            self.background_uniform_bind_group
+                                .as_ref()
+                                .expect("background bind group created during prepare"),
+                            &[offset],
+                        );
                     }
                     _ => unreachable!("draw stream and mode agree"),
                 }
@@ -1797,21 +2026,54 @@ fn clipped_bounds(bounds: TextBounds, resolution: crate::types::Resolution) -> [
 /// `extents.bottom` the bottom, independently - a downward shadow must not
 /// resurrect a run above the viewport.
 fn run_is_visible(
-    top: f32,
-    scale: f32,
-    scroll_y: f32,
-    run: &cosmic_text::LayoutRun,
-    bounds_min_y: i32,
-    bounds_max_y: i32,
+    area: &TextArea<'_>,
+    scroll: [f32; 2],
+    run: &cosmic_text::LayoutRun<'_>,
+    bounds: [i32; 4],
     extents: DecorationExtents,
-    rotation: f32
 ) -> bool {
-    if normalized_rotation(rotation) != 0.0 {
-        return true;
+    if run.glyphs.is_empty() {
+        return false;
     }
-    let start_y = top + run.line_top * scale + scroll_y;
-    let end_y = start_y + run.line_height * scale;
-    start_y - extents.top <= bounds_max_y as f32 && bounds_min_y as f32 <= end_y + extents.bottom
+
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+
+    for glyph in run.glyphs {
+        let left = glyph.x + glyph.x_offset;
+        min_x = min_x.min(left);
+        max_x = max_x.max(left + glyph.w);
+    }
+
+    let rect = [
+        area.left + min_x * area.scale,
+        area.top + run.line_top * area.scale,
+        (max_x - min_x) * area.scale,
+        run.line_height * area.scale,
+    ];
+
+    run_rect_is_visible(
+        rect,
+        rotation_transform(area),
+        scroll,
+        bounds,
+        extents,
+    )
+}
+
+fn run_rect_is_visible(
+    rect: [f32; 4],
+    rotation: [f32; 4],
+    scroll: [f32; 2],
+    bounds: [i32; 4],
+    extents: DecorationExtents,
+) -> bool {
+    vector_rect_visible(
+        rotated_rect_aabb(rect, rotation),
+        scroll,
+        bounds,
+        extents,
+    )
 }
 
 fn vector_rect_visible(
@@ -1831,7 +2093,25 @@ fn vector_rect_visible(
         && y + height + extents.bottom + SLACK >= bounds[1] as f32
         && y - extents.top - SLACK <= bounds[3] as f32
 }
+fn vector_glyph_rect(
+    area: &TextArea<'_>,
+    glyph: &cosmic_text::LayoutGlyph,
+    line_y: f32,
+    glyph_bounds: [f32; 4],
+    units_per_em: f32,
+) -> [f32; 4] {
+    let scale = glyph.font_size * area.scale / units_per_em;
 
+    let glyph_x = area.left + (glyph.x + glyph.x_offset) * area.scale;
+    let glyph_y = area.top + (line_y + glyph.y_offset) * area.scale;
+
+    [
+        glyph_x + glyph_bounds[0] * scale,
+        glyph_y - glyph_bounds[3] * scale,
+        (glyph_bounds[2] - glyph_bounds[0]) * scale,
+        (glyph_bounds[3] - glyph_bounds[1]) * scale,
+    ]
+}
 /// Classify a placement-valid cache hit. `Direct` when nothing about the
 /// placement changed; `ReCull` when the cached candidate set is complete and
 /// can be shifted/re-culled (raster candidates forbid a left/top shift
@@ -1992,6 +2272,129 @@ fn physical_decorations_for_area(
 
     Ok(decorations)
 }
+fn buffer_layout_bounds(
+    buffer: &cosmic_text::Buffer,
+) -> Option<[f32; 4]> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for run in buffer.layout_runs() {
+        if !run.line_top.is_finite()
+            || !run.line_height.is_finite()
+        {
+            continue;
+        }
+
+        min_y = min_y.min(run.line_top);
+        max_y = max_y.max(run.line_top + run.line_height);
+
+        if run.glyphs.is_empty() {
+            min_x = min_x.min(0.0);
+            max_x = max_x.max(run.line_w);
+            continue;
+        }
+
+        for glyph in run.glyphs {
+            let x0 = glyph.x;
+            let x1 = glyph.x + glyph.w;
+
+            min_x = min_x.min(x0.min(x1));
+            max_x = max_x.max(x0.max(x1));
+        }
+    }
+
+    if !min_x.is_finite()
+        || !min_y.is_finite()
+        || !max_x.is_finite()
+        || !max_y.is_finite()
+        || max_x <= min_x
+        || max_y <= min_y
+    {
+        return None;
+    }
+
+    Some([
+        min_x,
+        min_y,
+        max_x - min_x,
+        max_y - min_y,
+    ])
+}
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BackgroundUniform {
+    rect: [f32; 4],
+    color: [f32; 4],
+    clip: [f32; 4],
+    rotation: [f32; 4],
+    offset_depth: [f32; 4],
+}
+fn make_background_uniform(
+    layout_bounds: [f32; 4],
+    left: f32,
+    top: f32,
+    scale: f32,
+    rotation_degrees: f32,
+    rotation_origin_offset: [f32; 2],
+    clip: [f32; 4],
+    depth: f32,
+    decoration: &PhysicalDecoration,
+) -> Option<BackgroundUniform> {
+    let DecorationMode::Background {
+        width_percent,
+        height_percent,
+    } = decoration.mode
+    else {
+        return None;
+    };
+
+    let [base_x, base_y, base_width, base_height] = layout_bounds;
+
+    let original_width = base_width * scale;
+    let original_height = base_height * scale;
+
+    let width = original_width * f32::from(width_percent) / 100.0;
+    let height = original_height * f32::from(height_percent) / 100.0;
+
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+
+    let x = left
+        + base_x * scale
+        + (original_width - width) * 0.5;
+
+    let y = top
+        + base_y * scale
+        + (original_height - height) * 0.5;
+
+    let degrees = normalized_rotation(rotation_degrees);
+    let (sin, cos) = degrees.to_radians().sin_cos();
+
+    let origin = [
+        left + rotation_origin_offset[0],
+        top + rotation_origin_offset[1],
+    ];
+
+    Some(BackgroundUniform {
+        rect: [x, y, width, height],
+        color: decoration.color,
+        clip,
+        rotation: [cos, sin, origin[0], origin[1]],
+        offset_depth: [
+            decoration.offset[0],
+            decoration.offset[1],
+            depth,
+            0.0,
+        ],
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2060,32 +2463,94 @@ mod tests {
         DecorationExtents::default()
     }
 
-    #[test]
-    fn run_visibility_applies_fractional_and_negative_scroll_at_inclusive_edges() {
-        let layout_run = run(10.0, 5.0);
-        let e = no_extents();
-        assert!(run_is_visible(0.0, 1.0, -15.0, &layout_run, 0, 10, e, 0.0));
-        assert!(run_is_visible(0.5, 1.0, -10.5, &layout_run, 0, 5, e, 0.0));
-        assert!(!run_is_visible(0.0, 1.0, -15.1, &layout_run, 0, 10, e, 0.0));
+    fn no_extents() -> DecorationExtents {
+        DecorationExtents::default()
     }
 
-    /// A run pushed off the top by scroll must be revived by an UPWARD
-    /// decoration reach, not by a downward one. A single scalar margin
-    /// cannot tell those apart.
+    #[test]
+    fn run_visibility_applies_fractional_and_negative_scroll_at_inclusive_edges() {
+        let rect = [0.0, 10.0, 0.0, 5.0];
+        let rotation = [1.0, 0.0, 0.0, 0.0];
+        let e = no_extents();
+
+        assert!(run_rect_is_visible(
+            rect,
+            rotation,
+            [0.0, -15.0],
+            [0, 0, 10, 10],
+            e,
+        ));
+
+        assert!(run_rect_is_visible(
+            [0.0, 10.5, 0.0, 5.0],
+            rotation,
+            [0.0, -10.5],
+            [0, 0, 10, 5],
+            e,
+        ));
+
+        assert!(!run_rect_is_visible(
+            rect,
+            rotation,
+            [0.0, -15.1],
+            [0, 0, 10, 10],
+            e,
+        ));
+    }
+
     #[test]
     fn run_visibility_uses_the_side_the_decoration_actually_reaches() {
-        let layout_run = run(10.0, 5.0);
+        let rect = [0.0, 10.0, 0.0, 5.0];
+        let rotation = [1.0, 0.0, 0.0, 0.0];
+
         let up = DecorationExtents {
             bottom: 4.0,
             ..DecorationExtents::default()
         };
+
         let down = DecorationExtents {
             top: 4.0,
             ..DecorationExtents::default()
         };
-        // Run sits just above the bounds: only `bottom` reach can save it.
-        assert!(!run_is_visible(0.0, 1.0, -17.0, &layout_run, 0, 10, down, 0.0));
-        assert!(run_is_visible(0.0, 1.0, -17.0, &layout_run, 0, 10, up, 0.0));
+
+        assert!(!run_rect_is_visible(
+            rect,
+            rotation,
+            [0.0, -17.0],
+            [0, 0, 10, 10],
+            down,
+        ));
+
+        assert!(run_rect_is_visible(
+            rect,
+            rotation,
+            [0.0, -17.0],
+            [0, 0, 10, 10],
+            up,
+        ));
+    }
+
+    #[test]
+    fn rotated_run_visibility_culls_using_the_rotated_bounds() {
+        let (sin, cos) = 10.0_f32.to_radians().sin_cos();
+        let rotation = [cos, sin, 0.0, 0.0];
+        let bounds = [0, 0, 200, 100];
+
+        assert!(!run_rect_is_visible(
+            [40.0, 500.0, 300.0, 30.0],
+            rotation,
+            [0.0, 0.0],
+            bounds,
+            no_extents(),
+        ));
+
+        assert!(run_rect_is_visible(
+            [40.0, 0.0, 300.0, 30.0],
+            rotation,
+            [0.0, 0.0],
+            bounds,
+            no_extents(),
+        ));
     }
 
     #[test]

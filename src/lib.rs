@@ -51,6 +51,8 @@ pub(crate) const BORDER_SHADER_WGSL: &str = concat!(
     "\n",
     include_str!("border_shader.wgsl")
 );
+pub(crate) const BACKGROUND_SHADER_WGSL: &str =
+    include_str!("background_shader.wgsl");
 // Full shader (with dilation) is not yet synced with simple_shader fixes.
 // Kept internal until it's brought up to parity.
 const _SHADER_WGSL: &str = include_str!("shader.wgsl");
